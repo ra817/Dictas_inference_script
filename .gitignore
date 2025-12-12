@@ -1,0 +1,9 @@
+model_checkpoint/
+
+# Ignore all .pth files
+*.pth
+
+results/
+testing_data/
+data/
+equal_patches/
