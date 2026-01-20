@@ -1,0 +1,27 @@
+
+system:
+  device: 0
+  seed: 222
+
+data:
+  path: "data/normal_image_support"
+
+preprocessing:
+  image_size: 224
+
+backbone:
+  name: "clip_base"
+  config: "model_checkpoints/backbone/Vit-B-16.json"
+  checkpoint: "model_checkpoints/backbone/VIT_b_16_clip.pt"
+  layers: [2,5,7,11]
+
+dictionary:
+  checkpoint: "model_checkpoints/dictionary/epoch_30.pth"
+
+postprocessing:
+  scale_list: [1,3]      #controls how big a local area of patches is compared when detecting anomalies (small vs large defects).
+  sigm: 6                #smoothing anomaly scores(favoring gradual not abrupt variations)
+  thres: 0.1             #filtering patches(using anomaly scores)
+
+output:
+  save_dir: "results/pcb_results_1"

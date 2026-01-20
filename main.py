@@ -1,146 +1,94 @@
-import torch
-import time
-import yaml
-import argparse
 import os
-from src.inference.runner import run_inference_on_image
-from src.models.model import load_dictas_model
+import cv2
+import json
+import torch
+import argparse
+import numpy as np
+import matplotlib.pyplot as plt
+import torch.nn.functional as F
+from PIL import Image
+from scipy.ndimage import gaussian_filter
+
+from models.dictionary.DictAS import MyDictionary
+from models.backbone.model_CLIP import Load_CLIP
+from utils import _transform_test, load_images_from_dir, load_yaml_config, norm_patch, setup_seed, binary_mask
 
 
-def load_config(config_path: str):
-    """Load YAML configuration file."""
-    with open(config_path, "r") as f:
-        return yaml.safe_load(f)
+#MAIN TEST
+def test(config):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    os.makedirs(config.output.save_dir, exist_ok=True)
+
+    #BACKBONE LAYERS
+    model_CLIP, _, _ = Load_CLIP(config.preprocessing.image_size, config.backbone.checkpoint, device=device)
+    model_CLIP.eval().to(device)
+
+    #DICTIONARY LAYERS
+    with open(config.backbone.config, "r") as f:
+        model_configs = json.load(f)
+
+    Mymodel = MyDictionary(model_configs, config).to(device)
+    Mymodel.eval()
+
+    checkpoint = torch.load(config.dictionary.checkpoint, map_location=device)
+    Mymodel.load_state_dict(checkpoint["Mymodel"])
 
 
-def parse_args():
-    """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(description="PCB Defect Detection Inference")
+    #TEST DATA
+    transform_image = _transform_test(config.preprocessing.image_size)
+    image_paths = load_images_from_dir(config.data.path)
+    assert len(image_paths) >= 2, "Need at least 2 images"
 
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="config/inference_config.yaml",
-        help="Path to the inference configuration file",
-    )
-
-    # Option 1: Single image
-    parser.add_argument(
-        "--img",
-        type=str,
-        help="Path to a single input image",
-    )
-
-    # Option 2: Folder of images
-    parser.add_argument(
-        "--img_dir",
-        type=str,
-        help="Path to a directory containing multiple images",
-    )
-
-    return parser.parse_args()
+    #DICTIONARY MEMORY
+    patch_good_tokens_memory = None
 
 
-def get_all_images(folder_path):
-    """Return a list of full image paths in folder (recursively)."""
-    exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
-    img_list = []
+    for idx, img_path in enumerate(image_paths):
+        print(f"[{idx+1}/{len(image_paths)}] {os.path.basename(img_path)}")
 
-    for root, dirs, files in os.walk(folder_path):
-        for name in files:
-            if name.lower().endswith(exts):
-                img_list.append(os.path.join(root, name))
+        #Image loading
+        img_pil = Image.open(img_path)
+        img_tensor = transform_image(img_pil).unsqueeze(0).to(device)
 
-    return img_list
+        with torch.no_grad():
+            _, _, patch_tokens = model_CLIP.encode_image(img_tensor, config.backbone.layers)
+            patch_tokens = [norm_patch(p, True) for p in patch_tokens]
+            patch_tokens = [Mymodel.Value_Generator(p) for p in patch_tokens]
 
+        #Init memory
+        if idx == 0:
+            patch_good_tokens_memory = patch_tokens
+            print("Dictionary initialized")
+            continue
 
-def main():
+        #Test
+        with torch.no_grad():
+            anomaly_map_list, _ = Mymodel(patch_tokens, patch_good_tokens_memory)
 
-    global_normal=0
-    global_abnormal=0
+            anomaly_maps = []
+            for amap in anomaly_map_list:
+                amap = F.interpolate(amap.unsqueeze(1), size=config.preprocessing.image_size, mode="bilinear", align_corners=True).squeeze()
+                anomaly_maps.append(amap)
 
-    args = parse_args()
-
-    # Validate input mode
-    if (args.img is None) and (args.img_dir is None):
-        raise ValueError("Please provide --img OR --img_dir")
-
-    if (args.img is not None) and (args.img_dir is not None):
-        raise ValueError("Use only one input mode: --img OR --img_dir, not both.")
-
-    # Load configuration
-    config = load_config(args.config)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
+            anomaly_map = torch.mean(torch.stack(anomaly_maps, dim=0), dim=0).cpu().numpy()
+            anomaly_map = gaussian_filter(anomaly_map, sigma=config.postprocessing.sigm)
 
 
-    # Model loading timing
-    model_load_start = time.perf_counter()
+        #VISUALIZATION
+        binary_mask(img_path, anomaly_map, save_path=config.output.save_dir)
 
-    model_path = config["model"]["checkpoint_path"]
-    model = load_dictas_model(config, model_path, device)
-
-    model_load_time = time.perf_counter() - model_load_start
-    print(f"Model loaded in {model_load_time:.2f} seconds")
-
-    threshold = config["model"]["thresold"]
-    save_root = config["output"]["save_root"]
-    img_size = config["Data"]["image_size"]
+        #Update memory
+        updated_memory = []
+        for old, new in zip(patch_good_tokens_memory, patch_tokens):
+            updated_memory.append(torch.cat([old, new], dim=0))
+        patch_good_tokens_memory = updated_memory
 
 
-
-    #Inference mode: SINGLE IMAGE
-    if args.img is not None:
-        print(f"\nRunning inference on single image: {args.img}")
-
-        inference_start = time.perf_counter()
-
-        abnormal, normal = run_inference_on_image(
-            model=model,
-            image_path=args.img,
-            img_size=img_size,
-            device=device,
-            thresold=threshold,
-            save_dir=save_root
-        )
-        global_abnormal+=abnormal
-        global_normal+=normal
-
-        total_inference_time = time.perf_counter() - inference_start
-
-    #Inference mode: FOLDER
-    if args.img_dir is not None:
-        print(f"\nRunning inference on folder: {args.img_dir}")
-
-        image_list = get_all_images(args.img_dir)
-        if len(image_list) == 0:
-            raise ValueError("No images found in the provided folder.")
-
-        print(f"Found {len(image_list)} images.")
-
-        inference_start = time.perf_counter()
-
-        for idx, img_path in enumerate(image_list):
-            print(f"[{idx+1}/{len(image_list)}] Processing: {img_path}")
-
-            abnormal, normal = run_inference_on_image(
-                model=model,
-                image_path=img_path,
-                img_size=img_size,
-                device=device,
-                thresold=threshold,
-                save_dir=save_root
-            )
-            global_abnormal+=abnormal
-            global_normal+=normal
-
-        total_inference_time = time.perf_counter() - inference_start
-
-    print(f"TOTAL NORMAL PATCHES   = {global_normal}")
-    print(f"TOTAL ABNORMAL PATCHES = {global_abnormal}")
-    print(f"\nFolder inference completed in {total_inference_time:.2f} seconds")
-    print(f"Total script runtime: {model_load_time + total_inference_time:.2f} seconds")
 
 
 if __name__ == "__main__":
-    main()
+
+    config = load_yaml_config("config/default.yaml")
+    torch.cuda.set_device(config.system.device)
+    setup_seed(config.system.seed)
+    test(config)
